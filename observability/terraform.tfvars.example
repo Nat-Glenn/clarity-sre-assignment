@@ -1,0 +1,45 @@
+# Purpose: Example inputs for the observability Terraform configuration.
+# Workflow: Copy to terraform.tfvars (git-ignored) and replace the placeholder values.
+# Inputs/outputs: Values for the variables declared in variables.tf.
+# Used by: `terraform plan -var-file=terraform.tfvars` (or auto-loaded as terraform.tfvars).
+# Do NOT put Datadog credentials here. Export DD_API_KEY, DD_APP_KEY and DD_HOST instead.
+
+# --- Identity: must match the `service` and `env` tags on the application's metrics ---
+service_name = "example-backend"
+environment  = "production"
+extra_tags   = ["team:example-platform"]
+
+# --- Notification routing (Datadog @-handles) ---
+critical_notification_targets = ["@pagerduty-example-backend"] # use a paging integration
+warning_notification_targets  = ["@slack-engineering-alerts"]  # use a non-paging channel
+
+# --- Thresholds (illustrative starting points; tune with historical data and SLOs) ---
+business_failure_threshold        = 1
+error_rate_threshold_percent      = 5
+error_min_failed_requests         = 5
+latency_p95_threshold_ms          = 3000
+latency_min_request_count         = 20
+db_pool_checkout_p95_threshold_ms = 100
+
+# --- Custom metric names (override to match your instrumentation; these are placeholders) ---
+# metric_names = {
+#   business_transaction_failures = "app.business_transaction.failures"
+#   requests                      = "app.requests"
+#   request_duration_ms           = "app.request.duration_ms"
+#   db_pool_checkout_wait_ms      = "app.db.pool.checkout_wait_ms"
+# }
+
+# --- Synthetic GraphQL availability probe ---
+graphql_endpoint_url = "https://api.example.com/graphql"
+
+# Safe, read-only operation. `__typename` exists on every schema, so no schema knowledge is assumed.
+# Replace with a real read-only query if you want the probe to exercise more of the stack.
+graphql_request_body            = "{\"query\":\"query AvailabilityProbe { __typename }\"}"
+graphql_response_jsonpath       = "$.data.__typename"
+graphql_response_expected_regex = ".+"
+
+# graphql_request_headers = { "Authorization" = "Bearer {{ GRAPHQL_PROBE_TOKEN }}" } # Datadog global variable
+
+synthetic_locations                    = ["aws:us-east-1", "aws:us-west-2", "aws:eu-west-1"]
+synthetic_min_location_failed          = 2
+synthetic_min_failure_duration_seconds = 120

@@ -1,0 +1,10 @@
+# Purpose: Example backend settings for manual `terraform init -backend-config=backend.hcl`.
+# Workflow: Optional; scripts/deploy.sh passes the same settings as flags automatically.
+# Inputs/outputs: S3 backend arguments. Replace the placeholders with your bootstrap output.
+# Used by: terraform init in this directory.
+
+bucket       = "clarity-eks-tfstate-111122223333-eu-west-1"
+key          = "infrastructure/terraform.tfstate"
+region       = "eu-west-1"
+encrypt      = true
+use_lockfile = true # S3-native state locking (Terraform >= 1.10); no DynamoDB table

@@ -1,0 +1,63 @@
+# Purpose: Keep Terraform state, local Terraform files, plans, credentials and real
+#          variable files out of version control.
+# Workflow: Repository hygiene for the Terraform observability and EKS code.
+# Deliberately committed: .terraform.lock.hcl (provider version lock) and
+#          terraform.tfvars.example (documented placeholder inputs).
+
+# Terraform local directories and state (state can contain secrets)
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+crash.log
+crash.*.log
+
+# Plan files (may contain sensitive values)
+*.tfplan
+*.tfplan.json
+tfplan
+tfplan.*
+*.plan
+
+# Real variable files (only the .example file is committed)
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+
+# Terraform EKS stacks: generated deployment artifacts and real backend config.
+# terraform/.generated holds the offline bundle, downloaded Terraform/kubectl binaries,
+# the provider mirror and generated infrastructure outputs (all rebuilt by the scripts).
+terraform/.generated/
+terraform-providers/
+kubeconfig
+*.kubeconfig
+backend.hcl
+# Lock files are committed only in the two root modules; running `terraform test` inside a module creates one.
+terraform/modules/**/.terraform.lock.hcl
+*.tgz
+*.zip
+
+# Local overrides and CLI config
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials
+credentials.json
+.datadog*
+.aws/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,11 @@
+# Purpose: Example optional overrides for the application stack.
+# Workflow: `cp terraform.tfvars.example terraform.tfvars` (git-ignored) before running scripts/deploy.sh;
+#           prepare-bundle.sh copies terraform.tfvars into the deployment bundle if it exists.
+# Inputs/outputs: Values for variables.tf. Cluster details and the image are injected automatically
+#                 (infrastructure.auto.tfvars.json), so do not set them here.
+# Used by: terraform plan/apply in this directory (auto-loaded as terraform.tfvars).
+# Do not put secrets here: the file is uploaded to a private S3 bucket and read on the admin host.
+
+# namespace = "hello-world"
+# replicas  = 3
+# greeting  = "Hello World from Clarity EKS"

@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Purpose: Shared helpers sourced by the operator-side scripts (bootstrap-state, mirror-image,
+#          prepare-bundle, deploy, destroy): configuration, logging, Terraform wrappers and the
+#          SSM Run Command runner with accurate status/failure reporting.
+# Workflow: Runs on the operator's internet-connected machine (macOS or Linux, bash >= 3.2).
+# Inputs (environment):
+#   AWS_REGION / AWS_DEFAULT_REGION  Region to deploy to (or the AWS CLI default region)
+#   NAME                             Resource name prefix and cluster name (default: clarity-eks)
+#   STATE_BUCKET                     Override the derived state bucket name
+#   SSM_TIMEOUT_SECONDS              Max time for one SSM command (default: 2400)
+# Outputs: Shell variables and functions only; nothing is executed on source.
+# Used by: scripts/*.sh (not remote-run.sh, which runs on the admin instance).
+
+# shellcheck shell=bash
+set -euo pipefail
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TERRAFORM_DIR="$(cd "${SCRIPTS_DIR}/.." && pwd)"
+INFRA_DIR="${TERRAFORM_DIR}/infrastructure"
+GENERATED_DIR="${TERRAFORM_DIR}/.generated" # git-ignored: backend config, bundle, caches
+
+NAME="${NAME:-clarity-eks}"
+SSM_TIMEOUT_SECONDS="${SSM_TIMEOUT_SECONDS:-2400}"
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() {
+  log "ERROR: $*"
+  exit 1
+}
+
+require_cmd() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "${cmd}" >/dev/null 2>&1 || die "required command not found: ${cmd}"
+  done
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# Sets REGION, ACCOUNT_ID, STATE_BUCKET and the Terraform argument arrays used below.
+resolve_context() {
+  require_cmd aws terraform
+
+  REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+  [[ -n "${REGION}" ]] || die "no region: set AWS_REGION (or configure a default region)"
+  export AWS_REGION="${REGION}" AWS_DEFAULT_REGION="${REGION}"
+
+  ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)" ||
+    die "cannot call AWS STS: check your AWS credentials"
+
+  # Bucket names are globally unique; account id + region make the default collision-free.
+  STATE_BUCKET="${STATE_BUCKET:-${NAME}-tfstate-${ACCOUNT_ID}-${REGION}}"
+  [[ ${#STATE_BUCKET} -le 63 ]] || die "state bucket name too long (${#STATE_BUCKET} > 63); shorten NAME"
+
+  mkdir -p "${GENERATED_DIR}"
+
+  INFRA_VAR_ARGS=(-var "region=${REGION}" -var "name=${NAME}" -var "state_bucket_name=${STATE_BUCKET}")
+  INFRA_BACKEND_ARGS=(
+    -backend-config="bucket=${STATE_BUCKET}"
+    -backend-config="key=infrastructure/terraform.tfstate"
+    -backend-config="region=${REGION}"
+    -backend-config="encrypt=true"
+    -backend-config="use_lockfile=true"
+  )
+}
+
+# Terraform wrappers for the infrastructure root (run from the operator machine).
+infra_tf() { terraform -chdir="${INFRA_DIR}" "$@"; }
+
+infra_init() {
+  infra_tf init -input=false -reconfigure "${INFRA_BACKEND_ARGS[@]}"
+}
+
+infra_apply() {
+  # Remaining arguments (e.g. -var ...) are appended so callers can switch phases.
+  infra_tf apply -input=false -auto-approve -lock-timeout=5m "${INFRA_VAR_ARGS[@]}" "$@"
+}
+
+# Updates root outputs in state from the current configuration without changing any resource.
+# Used after a targeted apply (which does not refresh outputs) so the image manifest is current.
+infra_refresh_outputs() {
+  infra_tf apply -refresh-only -input=false -auto-approve -lock-timeout=5m "${INFRA_VAR_ARGS[@]}"
+}
+
+infra_output() { infra_tf output -raw "$1"; }
+
+# ---------------------------------------------------------------------------
+# AWS waiters
+# ---------------------------------------------------------------------------
+
+# Waits until the instance is registered with Systems Manager (PingStatus=Online).
+wait_for_ssm_online() {
+  local instance_id="$1" attempts=60 status
+  log "Waiting for ${instance_id} to register with Systems Manager..."
+  while ((attempts > 0)); do
+    status="$(aws ssm describe-instance-information \
+      --filters "Key=InstanceIds,Values=${instance_id}" \
+      --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null || true)"
+    if [[ "${status}" == "Online" ]]; then
+      log "Admin instance is Online in Systems Manager."
+      return 0
+    fi
+    attempts=$((attempts - 1))
+    sleep 10
+  done
+  die "admin instance ${instance_id} did not become Online in SSM (check VPC endpoints and instance profile)"
+}
+
+# ---------------------------------------------------------------------------
+# SSM Run Command
+# ---------------------------------------------------------------------------
+
+# Builds the command that runs on the admin host: fetch the bundle from private S3, verify its
+# checksum, unpack it and run remote-run.sh <action>. Contains no quotes so it embeds in JSON as is.
+remote_command() {
+  local action="$1"
+  # shellcheck disable=SC1091 # bundle.env is generated by prepare-bundle.sh
+  source "${GENERATED_DIR}/bundle.env"
+  printf '%s' "set -eu; mkdir -p /opt/clarity; \
+aws s3 cp ${BUNDLE_S3_URI} /opt/clarity/bundle.tgz --region ${REGION} --only-show-errors; \
+sha256sum /opt/clarity/bundle.tgz | grep -q ${BUNDLE_SHA256}; \
+rm -rf /opt/clarity/clarity-bundle; tar -xzf /opt/clarity/bundle.tgz -C /opt/clarity; \
+bash /opt/clarity/clarity-bundle/remote-run.sh ${action}"
+}
+
+# Runs one command on the instance via AWS-RunShellScript and waits for a terminal status.
+# Returns non-zero (after printing stdout/stderr and the S3 location of full output) on any
+# status other than Success, so callers can rely on `set -e`.
+ssm_run() {
+  local instance_id="$1" comment="$2" command="$3" output_bucket="$4"
+  local params command_id status deadline err_file
+
+  params="$(printf '{"commands":["%s"],"executionTimeout":["%s"]}' "${command}" "${SSM_TIMEOUT_SECONDS}")"
+
+  command_id="$(aws ssm send-command \
+    --instance-ids "${instance_id}" \
+    --document-name AWS-RunShellScript \
+    --comment "${comment}" \
+    --timeout-seconds 120 \
+    --parameters "${params}" \
+    --output-s3-bucket-name "${output_bucket}" \
+    --output-s3-key-prefix ssm-output \
+    --query Command.CommandId --output text)" || die "failed to send SSM command"
+  log "SSM command ${command_id} sent (${comment}). Waiting for completion..."
+
+  err_file="$(mktemp)"
+  deadline=$(($(date +%s) + SSM_TIMEOUT_SECONDS + 180))
+  while :; do
+    # The invocation record can lag the send call; "InvocationDoesNotExist" just means "not yet".
+    if status="$(aws ssm get-command-invocation --command-id "${command_id}" \
+      --instance-id "${instance_id}" --query Status --output text 2>"${err_file}")"; then
+      case "${status}" in
+        Success) break ;;
+        Pending | InProgress | Delayed) ;;
+        *) break ;; # Failed, Cancelled, TimedOut, Cancelling, ...
+      esac
+    elif ! grep -q InvocationDoesNotExist "${err_file}"; then
+      cat "${err_file}" >&2
+      rm -f "${err_file}"
+      die "could not read status of SSM command ${command_id}"
+    fi
+    if (($(date +%s) >= deadline)); then
+      rm -f "${err_file}"
+      die "timed out waiting for SSM command ${command_id}"
+    fi
+    sleep 10
+  done
+  rm -f "${err_file}"
+
+  log "---- command output (stdout, last 24 KB) ----"
+  aws ssm get-command-invocation --command-id "${command_id}" --instance-id "${instance_id}" \
+    --query StandardOutputContent --output text >&2 || true
+  if [[ "${status}" != "Success" ]]; then
+    log "---- command error output (stderr) ----"
+    aws ssm get-command-invocation --command-id "${command_id}" --instance-id "${instance_id}" \
+      --query StandardErrorContent --output text >&2 || true
+    log "Full output: $(aws ssm get-command-invocation --command-id "${command_id}" \
+      --instance-id "${instance_id}" --query '[StandardOutputUrl,StandardErrorUrl]' --output text || true)"
+    log "SSM command ${command_id} finished with status: ${status}"
+    return 1
+  fi
+  log "SSM command ${command_id} finished: Success"
+}

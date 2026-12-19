@@ -1,0 +1,33 @@
+# Purpose: Example inputs for the infrastructure stack.
+# Workflow: Optional. `cp terraform.tfvars.example terraform.tfvars` (git-ignored) to override defaults.
+# Inputs/outputs: Values for variables.tf. `region`, `name` and `state_bucket_name` are supplied by
+#                 scripts/deploy.sh from AWS_REGION / NAME, so they are normally NOT set here.
+# Used by: terraform plan/apply in this directory (auto-loaded as terraform.tfvars).
+
+# kubernetes_version = "1.36"
+# architecture       = "amd64"   # or "arm64" (Graviton); drives nodes, admin host, image platform and binaries
+
+# --- Networking (defaults: 10.0.0.0/16 with three /24 private subnets in three AZs) ---
+# vpc_cidr                = "10.0.0.0/16"
+# availability_zone_count = 3
+# private_subnet_cidrs    = ["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"]
+
+# --- Worker nodes ---
+# node_instance_types = ["t3.medium"]
+# node_desired_size   = 3
+# node_min_size       = 3
+# node_max_size       = 4
+
+# --- Access: IAM roles/users that should get cluster-admin through EKS access entries ---
+# The admin instance is always granted access. List human administrators here (IAM role/user ARNs;
+# for IAM Identity Center roles use the role ARN WITHOUT the aws-reserved/sso.amazonaws.com path).
+# cluster_admin_principal_arns = ["arn:aws:iam::111122223333:role/platform-admins"]
+
+# --- Observability ---
+# log_retention_days        = 30
+# enable_container_insights = false  # opt-in; unverified in an isolated VPC (see README). Adds the logs endpoint and mirrors add-on images
+# vpc_cni_pod_identity       = true   # false = fall back to the CNI policy on the node role
+# node_imds_hop_limit        = null   # null = 1 (2 when Container Insights is enabled)
+
+# --- Cleanup behaviour ---
+# force_delete_storage = true   # allow destroy to delete non-empty ECR repos and the artifact bucket
